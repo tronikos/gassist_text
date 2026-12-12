@@ -1,6 +1,7 @@
 """Shared gRPC channel management for async Google Assistant clients."""
 
 import asyncio
+import math
 
 import google.auth.transport.grpc
 import google.auth.transport.requests
@@ -36,7 +37,7 @@ class _AsyncChannelBase:
 
     def __init__(
         self,
-        credentials: google.oauth2.credentials.Credentials,
+        credentials: google.oauth2.credentials.Credentials | None,
         api_endpoint: str = ASSISTANT_API_ENDPOINT,
     ) -> None:
         self._credentials = credentials
@@ -54,7 +55,7 @@ class _AsyncChannelBase:
         return self._lock
 
     async def _get_channel(self) -> grpc.aio.Channel:
-        """Return the authorized gRPC channel, creating it on first use.
+        """Return the gRPC channel, creating it on first use.
 
         A grpc.aio channel is bound to the event loop that is running when it is
         created, so it is created lazily to bind to the loop that calls the
@@ -62,22 +63,34 @@ class _AsyncChannelBase:
         """
         async with self._get_lock():
             if self._channel is None:
-                # Creating the channel credentials reads the CA bundle from
-                # disk, so keep it off the event loop. Refreshing the OAuth2
-                # token is blocking too, but gRPC invokes the auth metadata
+                # Creating channel credentials reads the CA bundle from disk,
+                # so keep it off the event loop. When OAuth2 credentials are
+                # attached at the channel level, gRPC invokes the auth metadata
                 # plugin on its own thread.
-                channel_credentials = await asyncio.get_running_loop().run_in_executor(
-                    None, _create_channel_credentials, self._credentials
-                )
+                if self._credentials is not None:
+                    channel_credentials = await asyncio.to_thread(
+                        _create_channel_credentials, self._credentials
+                    )
+                else:
+                    channel_credentials = await asyncio.to_thread(
+                        grpc.ssl_channel_credentials
+                    )
                 self._channel = grpc.aio.secure_channel(
                     self._api_endpoint, channel_credentials
                 )
             return self._channel
 
-    async def close(self) -> None:
-        """Close the underlying gRPC channel, if one was opened."""
+    async def close(self, grace: float | None = None) -> None:
+        """Close the underlying gRPC channel, if one was opened.
+
+        When ``grace`` is ``None``, active RPCs are cancelled immediately.
+        When ``grace`` is a non-negative number of seconds, active RPCs are
+        given up to that duration to finish before being cancelled.
+        """
+        if grace is not None and (not math.isfinite(grace) or grace < 0):
+            raise ValueError("grace must be a finite non-negative number")
         async with self._get_lock():
             channel = self._channel
             self._channel = None
             if channel is not None:
-                await channel.close(None)
+                await channel.close(grace)

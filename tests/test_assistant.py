@@ -882,6 +882,8 @@ def test_service_error_during_audio_stream_cancels_sender(
             embedded_assistant_pb2.AssistResponse,
         ],
     ) -> AsyncIterator[embedded_assistant_pb2.AssistResponse]:
+        # Consume config + first audio frame so abort runs while mic sleeps.
+        await anext(requests)
         await anext(requests)
         if context.cancelled():
             yield embedded_assistant_pb2.AssistResponse()
@@ -1650,3 +1652,363 @@ def test_reuse_across_separate_event_loops_after_close(
 
     assert run(run_once("loop1")) == ["loop1-1", "loop1-2"]
     assert run(run_once("loop2")) == ["loop2-1", "loop2-2"]
+
+
+def test_init_validates_credentials_or_access_token_provider(
+    credentials: google.oauth2.credentials.Credentials,
+) -> None:
+    """Test AssistantAsync requires exactly one of credentials or access_token_provider."""
+
+    async def provider() -> str:
+        return "tok"
+
+    with pytest.raises(ValueError, match="Exactly one of credentials"):
+        AssistantAsync()
+
+    with pytest.raises(ValueError, match="Exactly one of credentials"):
+        AssistantAsync(credentials, access_token_provider=provider)
+
+
+def test_access_token_provider_rotates_tokens_on_shared_channel() -> None:
+    """Test access_token_provider attaches per-RPC Bearer tokens on one shared channel."""
+    seen_auth: list[str] = []
+
+    async def handler(
+        requests: AsyncIterator[embedded_assistant_pb2.AssistRequest],
+        context: grpc.aio.ServicerContext[
+            embedded_assistant_pb2.AssistRequest,
+            embedded_assistant_pb2.AssistResponse,
+        ],
+    ) -> AsyncIterator[embedded_assistant_pb2.AssistResponse]:
+        md = {str(k): str(v) for k, v in (context.invocation_metadata() or ())}
+        auth = md.get("authorization", "")
+        seen_auth.append(auth)
+        async for _ in requests:
+            pass
+        await asyncio.sleep(0.02)
+        yield embedded_assistant_pb2.AssistResponse(
+            dialog_state_out=embedded_assistant_pb2.DialogStateOut(
+                supplemental_display_text=auth,
+                microphone_mode=embedded_assistant_pb2.DialogStateOut.CLOSE_MICROPHONE,
+            )
+        )
+
+    tokens = iter(["tok-1", "tok-2", "tok-3", "tok-4"])
+
+    async def provider() -> str:
+        return next(tokens)
+
+    async def scenario() -> tuple[str, str, set[str], bool]:
+        server, address = await serve_streaming_async(handler)
+        try:
+            async with AssistantAsync(
+                access_token_provider=provider, api_endpoint=address
+            ) as assistant:
+
+                async def one(query: str) -> str:
+                    events = [
+                        ev async for ev in assistant.assist_stream(text_query=query)
+                    ]
+                    dso = next(ev for ev in events if isinstance(ev, DialogStateEvent))
+                    return dso.text
+
+                r1 = await one("q1")
+                ch1 = assistant._channel
+                r2 = await one("q2")
+                ch2 = assistant._channel
+                r3, r4 = await asyncio.gather(one("q3"), one("q4"))
+                ch3 = assistant._channel
+                same_channel = ch1 is not None and ch1 is ch2 and ch2 is ch3
+                return r1, r2, {r3, r4}, same_channel
+        finally:
+            await server.stop(None)
+
+    r1, r2, concurrent_res, same_channel = run(scenario())
+    assert r1 == "Bearer tok-1"
+    assert r2 == "Bearer tok-2"
+    assert concurrent_res == {"Bearer tok-3", "Bearer tok-4"}
+    assert same_channel is True
+    assert set(seen_auth) == {
+        "Bearer tok-1",
+        "Bearer tok-2",
+        "Bearer tok-3",
+        "Bearer tok-4",
+    }
+
+
+def test_access_token_provider_uses_ssl_creds_only(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Test access_token_provider creates SSL-only channel credentials without composite auth."""
+    ssl_sentinel = object()
+    captured_creds: list[object] = []
+
+    def fake_ssl_creds() -> object:
+        return ssl_sentinel
+
+    def fail_composite(*args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("composite_channel_credentials should not be called")
+
+    def capture_secure_channel(
+        target: str, channel_creds: object, *args: Any, **kwargs: Any
+    ) -> grpc.aio.Channel:
+        captured_creds.append(channel_creds)
+        return grpc.aio.insecure_channel(target, *args, **kwargs)
+
+    monkeypatch.setattr(grpc, "ssl_channel_credentials", fake_ssl_creds)
+    monkeypatch.setattr(grpc, "composite_channel_credentials", fail_composite)
+    monkeypatch.setattr(grpc.aio, "secure_channel", capture_secure_channel)
+
+    async def provider() -> str:
+        return "tok"
+
+    async def handler(
+        requests: AsyncIterator[embedded_assistant_pb2.AssistRequest],
+        context: grpc.aio.ServicerContext[
+            embedded_assistant_pb2.AssistRequest,
+            embedded_assistant_pb2.AssistResponse,
+        ],
+    ) -> AsyncIterator[embedded_assistant_pb2.AssistResponse]:
+        async for _ in requests:
+            pass
+        yield embedded_assistant_pb2.AssistResponse(
+            dialog_state_out=embedded_assistant_pb2.DialogStateOut(
+                supplemental_display_text="ok",
+                microphone_mode=embedded_assistant_pb2.DialogStateOut.CLOSE_MICROPHONE,
+            )
+        )
+
+    async def scenario() -> None:
+        server, address = await serve_streaming_async(handler)
+        try:
+            async with AssistantAsync(
+                access_token_provider=provider, api_endpoint=address
+            ) as assistant:
+                events = [ev async for ev in assistant.assist_stream(text_query="hi")]
+                assert len(events) == 1
+        finally:
+            await server.stop(None)
+
+    run(scenario())
+    assert captured_creds == [ssl_sentinel]
+
+
+def test_access_token_provider_error_propagates_before_rpc_starts() -> None:
+    """Test an error in access_token_provider aborts before opening channel or RPC."""
+    rpc_calls = 0
+
+    async def handler(
+        requests: AsyncIterator[embedded_assistant_pb2.AssistRequest],
+        context: grpc.aio.ServicerContext[
+            embedded_assistant_pb2.AssistRequest,
+            embedded_assistant_pb2.AssistResponse,
+        ],
+    ) -> AsyncIterator[embedded_assistant_pb2.AssistResponse]:
+        nonlocal rpc_calls
+        rpc_calls += 1
+        async for _ in requests:
+            pass
+        yield embedded_assistant_pb2.AssistResponse()
+
+    async def failing_provider() -> str:
+        raise RuntimeError("reauth required")
+
+    async def scenario() -> None:
+        server, address = await serve_streaming_async(handler)
+        try:
+            async with AssistantAsync(
+                access_token_provider=failing_provider, api_endpoint=address
+            ) as assistant:
+                with pytest.raises(RuntimeError, match="reauth required"):
+                    async for _ in assistant.assist_stream(text_query="hi"):
+                        pass
+                assert assistant._channel is None
+        finally:
+            await server.stop(None)
+
+    run(scenario())
+    assert rpc_calls == 0
+
+
+@pytest.mark.parametrize(
+    "bad_grace",
+    [-1.0, float("nan"), float("inf"), float("-inf")],
+)
+def test_close_validates_grace(
+    credentials: google.oauth2.credentials.Credentials,
+    bad_grace: float,
+) -> None:
+    """Test close() rejects negative or non-finite grace without dropping the channel."""
+
+    async def handler(
+        requests: AsyncIterator[embedded_assistant_pb2.AssistRequest],
+        context: grpc.aio.ServicerContext[
+            embedded_assistant_pb2.AssistRequest,
+            embedded_assistant_pb2.AssistResponse,
+        ],
+    ) -> AsyncIterator[embedded_assistant_pb2.AssistResponse]:
+        async for _ in requests:
+            pass
+        yield embedded_assistant_pb2.AssistResponse(
+            dialog_state_out=embedded_assistant_pb2.DialogStateOut(
+                supplemental_display_text="ok",
+                microphone_mode=embedded_assistant_pb2.DialogStateOut.CLOSE_MICROPHONE,
+            )
+        )
+
+    async def scenario() -> None:
+        server, address = await serve_streaming_async(handler)
+        assistant = AssistantAsync(credentials, api_endpoint=address)
+        try:
+            with pytest.raises(ValueError, match="grace"):
+                await assistant.close(grace=bad_grace)
+
+            _ = [ev async for ev in assistant.assist_stream(text_query="hi")]
+            ch = assistant._channel
+            assert ch is not None
+
+            with pytest.raises(ValueError, match="grace"):
+                await assistant.close(grace=bad_grace)
+            # Invalid grace must not orphan the open channel.
+            assert assistant._channel is ch
+        finally:
+            await assistant.close()
+            await server.stop(None)
+
+    run(scenario())
+
+
+def test_close_with_grace_completes_promptly_when_idle(
+    credentials: google.oauth2.credentials.Credentials,
+) -> None:
+    """Test close(grace=...) returns immediately when no RPCs are active."""
+
+    async def handler(
+        requests: AsyncIterator[embedded_assistant_pb2.AssistRequest],
+        context: grpc.aio.ServicerContext[
+            embedded_assistant_pb2.AssistRequest,
+            embedded_assistant_pb2.AssistResponse,
+        ],
+    ) -> AsyncIterator[embedded_assistant_pb2.AssistResponse]:
+        async for _ in requests:
+            pass
+        yield embedded_assistant_pb2.AssistResponse(
+            dialog_state_out=embedded_assistant_pb2.DialogStateOut(
+                supplemental_display_text="ok",
+                microphone_mode=embedded_assistant_pb2.DialogStateOut.CLOSE_MICROPHONE,
+            )
+        )
+
+    async def scenario() -> None:
+        server, address = await serve_streaming_async(handler)
+        assistant = AssistantAsync(credentials, api_endpoint=address)
+        try:
+            _ = [ev async for ev in assistant.assist_stream(text_query="hi")]
+            await asyncio.wait_for(assistant.close(grace=5.0), timeout=1.0)
+            assert assistant._channel is None
+        finally:
+            await assistant.close()
+            await server.stop(None)
+
+    run(scenario())
+
+
+def test_close_with_grace_waits_for_active_rpc_to_finish(
+    credentials: google.oauth2.credentials.Credentials,
+) -> None:
+    """Test close(grace=...) lets an in-flight RPC finish cleanly within the grace period."""
+    rpc_started = asyncio.Event()
+    release_rpc = asyncio.Event()
+
+    async def handler(
+        requests: AsyncIterator[embedded_assistant_pb2.AssistRequest],
+        context: grpc.aio.ServicerContext[
+            embedded_assistant_pb2.AssistRequest,
+            embedded_assistant_pb2.AssistResponse,
+        ],
+    ) -> AsyncIterator[embedded_assistant_pb2.AssistResponse]:
+        async for _ in requests:
+            pass
+        rpc_started.set()
+        await release_rpc.wait()
+        yield embedded_assistant_pb2.AssistResponse(
+            dialog_state_out=embedded_assistant_pb2.DialogStateOut(
+                supplemental_display_text="finished cleanly",
+                microphone_mode=embedded_assistant_pb2.DialogStateOut.CLOSE_MICROPHONE,
+            )
+        )
+
+    async def scenario() -> list[AssistEvent]:
+        server, address = await serve_streaming_async(handler)
+        assistant = AssistantAsync(credentials, api_endpoint=address)
+        try:
+
+            async def run_rpc() -> list[AssistEvent]:
+                return [ev async for ev in assistant.assist_stream(text_query="hi")]
+
+            rpc_task = asyncio.create_task(run_rpc())
+            await rpc_started.wait()
+
+            close_task = asyncio.create_task(assistant.close(grace=2.0))
+            await asyncio.sleep(0.05)
+            assert not close_task.done()
+
+            release_rpc.set()
+            events = await rpc_task
+            await close_task
+            assert assistant._channel is None
+            return events
+        finally:
+            await assistant.close()
+            await server.stop(None)
+
+    assert run(asyncio.wait_for(scenario(), timeout=3.0)) == [
+        DialogStateEvent(
+            text="finished cleanly",
+            conversation_state=None,
+            microphone_mode=MicrophoneMode.CLOSE_MICROPHONE,
+        )
+    ]
+
+
+def test_close_with_grace_cancels_active_rpc_on_timeout(
+    credentials: google.oauth2.credentials.Credentials,
+) -> None:
+    """Test close(grace=...) cancels an active RPC once the grace period expires."""
+    rpc_started = asyncio.Event()
+
+    async def handler(
+        requests: AsyncIterator[embedded_assistant_pb2.AssistRequest],
+        context: grpc.aio.ServicerContext[
+            embedded_assistant_pb2.AssistRequest,
+            embedded_assistant_pb2.AssistResponse,
+        ],
+    ) -> AsyncIterator[embedded_assistant_pb2.AssistResponse]:
+        async for _ in requests:
+            pass
+        rpc_started.set()
+        await asyncio.Event().wait()
+        empty: tuple[embedded_assistant_pb2.AssistResponse, ...] = ()
+        for resp in empty:
+            yield resp
+
+    async def scenario() -> None:
+        server, address = await serve_streaming_async(handler)
+        assistant = AssistantAsync(credentials, api_endpoint=address)
+        try:
+
+            async def run_rpc() -> None:
+                async for _ in assistant.assist_stream(text_query="hi"):
+                    pass
+
+            rpc_task = asyncio.create_task(run_rpc())
+            await rpc_started.wait()
+            await assistant.close(grace=0.1)
+            assert assistant._channel is None
+            with pytest.raises((grpc.RpcError, asyncio.CancelledError)):
+                await rpc_task
+        finally:
+            await assistant.close()
+            await server.stop(None)
+
+    run(asyncio.wait_for(scenario(), timeout=3.0))

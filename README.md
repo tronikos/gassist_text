@@ -63,7 +63,9 @@ and streams typed events (`EndOfUtteranceEvent`, `TranscriptEvent`, `AudioOutEve
 `DialogStateEvent`, and `ScreenOutEvent`). Unlike `TextAssistant` and
 `TextAssistantAsync`, it keeps no per-conversation state—`language_code` and
 `conversation_state` are passed per call—so a single instance can safely be shared
-across concurrent conversations over one multiplexed `grpc.aio` channel.
+across concurrent conversations over one multiplexed `grpc.aio` channel. Pass either
+`credentials` or an async `access_token_provider` callback for per-RPC OAuth2 token
+rotation without recreating the channel.
 
 ```python
 import asyncio

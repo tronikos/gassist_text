@@ -1,7 +1,13 @@
 """Async bidirectional streaming client for the Google Assistant Embedded API."""
 
 import asyncio
-from collections.abc import AsyncGenerator, AsyncIterable, AsyncIterator
+from collections.abc import (
+    AsyncGenerator,
+    AsyncIterable,
+    AsyncIterator,
+    Awaitable,
+    Callable,
+)
 import contextlib
 from dataclasses import dataclass
 from enum import StrEnum
@@ -436,15 +442,28 @@ class AssistantAsync(_AsyncChannelBase):
 
     def __init__(
         self,
-        credentials: google.oauth2.credentials.Credentials,
+        credentials: google.oauth2.credentials.Credentials | None = None,
         *,
+        access_token_provider: Callable[[], Awaitable[str]] | None = None,
         device_model_id: str = "default",
         device_id: str = "default",
         deadline_sec: float = DEFAULT_GRPC_DEADLINE,
         api_endpoint: str = ASSISTANT_API_ENDPOINT,
     ) -> None:
-        """Initialize the streaming Assistant client."""
+        """Initialize the streaming Assistant client.
+
+        Exactly one of ``credentials`` or ``access_token_provider`` must be
+        provided. When ``access_token_provider`` is given, it is awaited at the
+        start of each :meth:`assist_stream` call to obtain a fresh OAuth2 access
+        token attached as per-RPC ``authorization`` metadata, allowing token
+        rotation without recreating the underlying gRPC channel.
+        """
+        if (credentials is None) == (access_token_provider is None):
+            raise ValueError(
+                "Exactly one of credentials or access_token_provider must be provided"
+            )
         super().__init__(credentials, api_endpoint)
+        self._access_token_provider = access_token_provider
         self.device_model_id = device_model_id
         self.device_id = device_id
         self.deadline = deadline_sec
@@ -581,10 +600,15 @@ class AssistantAsync(_AsyncChannelBase):
         audio_in_chunk_size: int,
     ) -> AsyncGenerator[AssistEvent, None]:
         """Execute the gRPC stream and yield AssistEvent messages."""
+        metadata: tuple[tuple[str, str], ...] | None = None
+        if self._access_token_provider is not None:
+            token = await self._access_token_provider()
+            metadata = (("authorization", f"Bearer {token}"),)
+
         stub = embedded_assistant_pb2_grpc.EmbeddedAssistantStub(
             await self._get_channel()
         )
-        call = stub.Assist(None, timeout=self.deadline)
+        call = stub.Assist(None, timeout=self.deadline, metadata=metadata)
         config_req = embedded_assistant_pb2.AssistRequest(config=config)
         sender = _AudioSender(
             call,
