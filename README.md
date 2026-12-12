@@ -56,6 +56,45 @@ Notes:
 - Neither class is safe for concurrent use: both keep the conversation state of a
   single conversation. Use one instance per conversation, or serialize the calls.
 
+### Streaming audio and text example
+
+`AssistantAsync` supports bidirectional streaming for both audio and text inputs
+and streams typed events (`EndOfUtteranceEvent`, `TranscriptEvent`, `AudioOutEvent`,
+`DialogStateEvent`, and `ScreenOutEvent`). Unlike `TextAssistant` and
+`TextAssistantAsync`, it keeps no per-conversation state—`language_code` and
+`conversation_state` are passed per call—so a single instance can safely be shared
+across concurrent conversations over one multiplexed `grpc.aio` channel.
+
+```python
+import asyncio
+from gassist_text import (
+    AssistantAsync,
+    AudioOutEncoding,
+    AudioOutEvent,
+    DialogStateEvent,
+    EndOfUtteranceEvent,
+    MicrophoneMode,
+    TranscriptEvent,
+)
+
+async def main(credentials, audio_chunks):
+    async with AssistantAsync(credentials) as assistant:
+        async for event in assistant.assist_stream(
+            audio_in=audio_chunks,
+            audio_out_encoding=AudioOutEncoding.LINEAR16,
+            audio_out_sample_rate=16000,
+        ):
+            if isinstance(event, EndOfUtteranceEvent):
+                ...  # Stop capturing microphone audio
+            elif isinstance(event, TranscriptEvent) and event.is_final:
+                print(f"<you> {event.text}")
+            elif isinstance(event, AudioOutEvent):
+                ...  # Play raw 16-bit little-endian PCM chunk
+            elif isinstance(event, DialogStateEvent):
+                if event.microphone_mode is MicrophoneMode.DIALOG_FOLLOW_ON:
+                    ...  # Follow up using event.conversation_state
+```
+
 ## Limitations/Known issues
 
 If you see the issued commands in [My Google Activity](https://myactivity.google.com/myactivity) the library is working fine. If the commands don't have the expected outcome, don't open an issue in this repository. You should instead report the issue directly to [Google](https://github.com/googlesamples/assistant-sdk-python/issues). Examples of known Google Assistant API issues:

@@ -1,8 +1,9 @@
 """A fake Google Assistant gRPC service to test the clients against."""
 
-from collections.abc import AsyncIterator, Iterator
+from collections.abc import AsyncIterator, Callable, Iterator
 from concurrent import futures
 from dataclasses import dataclass, field
+from typing import TypeAlias
 
 import grpc
 import grpc.aio
@@ -112,6 +113,50 @@ async def serve_async(fake: FakeAssistant) -> tuple[grpc.aio.Server, str]:
     server = grpc.aio.server()
     embedded_assistant_pb2_grpc.add_EmbeddedAssistantServicer_to_server(
         _AsyncServicer(fake), server
+    )
+    port = server.add_insecure_port("localhost:0")
+    await server.start()
+    return server, f"localhost:{port}"
+
+
+StreamingAssistHandler: TypeAlias = Callable[
+    [
+        AsyncIterator[embedded_assistant_pb2.AssistRequest],
+        grpc.aio.ServicerContext[
+            embedded_assistant_pb2.AssistRequest,
+            embedded_assistant_pb2.AssistResponse,
+        ],
+    ],
+    AsyncIterator[embedded_assistant_pb2.AssistResponse],
+]
+
+
+class _StreamingAsyncServicer(embedded_assistant_pb2_grpc.EmbeddedAssistantServicer):
+    """Asyncio servicer delegating each Assist RPC to a test-provided handler."""
+
+    def __init__(self, handler: StreamingAssistHandler) -> None:
+        self._handler = handler
+
+    async def Assist(  # noqa: N802
+        self,
+        request_iterator: AsyncIterator[embedded_assistant_pb2.AssistRequest],
+        context: grpc.aio.ServicerContext[
+            embedded_assistant_pb2.AssistRequest,
+            embedded_assistant_pb2.AssistResponse,
+        ],
+    ) -> AsyncIterator[embedded_assistant_pb2.AssistResponse]:
+        """Delegate the bidirectional stream to the configured handler."""
+        async for response in self._handler(request_iterator, context):
+            yield response
+
+
+async def serve_streaming_async(
+    handler: StreamingAssistHandler,
+) -> tuple[grpc.aio.Server, str]:
+    """Start an asyncio fake service backed by a custom bidirectional handler."""
+    server = grpc.aio.server()
+    embedded_assistant_pb2_grpc.add_EmbeddedAssistantServicer_to_server(
+        _StreamingAsyncServicer(handler), server
     )
     port = server.add_insecure_port("localhost:0")
     await server.start()

@@ -27,7 +27,6 @@
 # - Close the gRPC channel when the assistant is closed
 # - Added TextAssistantAsync, an asyncio variant built on grpc.aio
 
-import asyncio
 from collections.abc import Iterator
 from dataclasses import dataclass, field
 from types import TracebackType
@@ -35,8 +34,6 @@ from types import TracebackType
 import google.auth.transport.grpc
 import google.auth.transport.requests
 import google.oauth2.credentials
-import grpc
-import grpc.aio
 
 from google.assistant.embedded.v1alpha2 import (
     embedded_assistant_pb2,
@@ -44,9 +41,12 @@ from google.assistant.embedded.v1alpha2 import (
 )
 
 from . import assistant_helpers
+from ._channel import (
+    ASSISTANT_API_ENDPOINT,
+    DEFAULT_GRPC_DEADLINE,
+    _AsyncChannelBase,
+)
 
-ASSISTANT_API_ENDPOINT = "embeddedassistant.googleapis.com"
-DEFAULT_GRPC_DEADLINE = 60 * 3 + 5
 PLAYING = embedded_assistant_pb2.ScreenOutConfig.PLAYING
 
 
@@ -133,25 +133,6 @@ class _TextAssistantBase:
             result.audio_chunks.append(resp.audio_out.audio_data)
 
 
-def _create_channel_credentials(
-    credentials: google.oauth2.credentials.Credentials,
-) -> grpc.ChannelCredentials:
-    """Create channel credentials that authorize each call with an OAuth2 token.
-
-    This is the credentials half of
-    :func:`google.auth.transport.grpc.secure_authorized_channel`, split out so
-    that it can also be used with :mod:`grpc.aio`, for which google-auth does
-    not provide a helper.
-    """
-    metadata_plugin = google.auth.transport.grpc.AuthMetadataPlugin(  # type: ignore[no-untyped-call]
-        credentials, google.auth.transport.requests.Request()
-    )
-    return grpc.composite_channel_credentials(
-        grpc.ssl_channel_credentials(),
-        grpc.metadata_call_credentials(metadata_plugin),
-    )
-
-
 class TextAssistant(_TextAssistantBase):
     """Assistant that supports text based conversations."""
 
@@ -211,7 +192,7 @@ class TextAssistant(_TextAssistantBase):
         return result.as_tuple()
 
 
-class TextAssistantAsync(_TextAssistantBase):
+class TextAssistantAsync(_AsyncChannelBase, _TextAssistantBase):
     """Assistant that supports text based conversations, using asyncio."""
 
     def __init__(
@@ -236,34 +217,16 @@ class TextAssistantAsync(_TextAssistantBase):
         deadline_sec: gRPC deadline in seconds for Google Assistant API call.
         api_endpoint: Address of Google Assistant API service.
         """
-        super().__init__(
-            language_code, device_model_id, device_id, display, audio_out, deadline_sec
+        _AsyncChannelBase.__init__(self, credentials, api_endpoint)
+        _TextAssistantBase.__init__(
+            self,
+            language_code,
+            device_model_id,
+            device_id,
+            display,
+            audio_out,
+            deadline_sec,
         )
-        self._credentials = credentials
-        self._api_endpoint = api_endpoint
-        self._channel: grpc.aio.Channel | None = None
-        self._lock = asyncio.Lock()
-
-    async def _get_channel(self) -> grpc.aio.Channel:
-        """Return the authorized gRPC channel, creating it on first use.
-
-        A grpc.aio channel is bound to the event loop that is running when it is
-        created, so it is created lazily to bind to the loop that calls assist()
-        rather than the one, if any, that constructed this object.
-        """
-        async with self._lock:
-            if self._channel is None:
-                # Creating the channel credentials reads the CA bundle from
-                # disk, so keep it off the event loop. Refreshing the OAuth2
-                # token is blocking too, but gRPC invokes the auth metadata
-                # plugin on its own thread.
-                channel_credentials = await asyncio.get_running_loop().run_in_executor(
-                    None, _create_channel_credentials, self._credentials
-                )
-                self._channel = grpc.aio.secure_channel(
-                    self._api_endpoint, channel_credentials
-                )
-            return self._channel
 
     async def __aenter__(self) -> "TextAssistantAsync":  # noqa: D105
         return self
@@ -275,13 +238,6 @@ class TextAssistantAsync(_TextAssistantBase):
         traceback: TracebackType | None,
     ) -> None:
         await self.close()
-
-    async def close(self) -> None:
-        """Close the underlying gRPC channel, if one was opened."""
-        async with self._lock:
-            if self._channel is not None:
-                await self._channel.close(None)
-                self._channel = None
 
     async def assist(self, text_query: str) -> tuple[str, bytes | None, bytes]:
         """Send a text request to the Assistant and return the response as a tuple of: [text, html, audio]."""
